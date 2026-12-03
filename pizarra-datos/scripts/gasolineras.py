@@ -6,7 +6,7 @@ Uso:  python scripts/gasolineras.py <carpeta_salida>
 Hace UNA sola petición con todas las estaciones de España (en vez de 52) para
 no cargar el servicio del Ministerio.
 """
-import json, os, sys, time, urllib.request, urllib.error
+import json, os, ssl, subprocess, sys, time, urllib.request, urllib.error
 
 URL = "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/"
 UA = "PizarraSolidaria/1.0 (+https://www.pizarrasolidaria.com/datos-en-directo/)"
@@ -19,19 +19,44 @@ CAMPOS = {
 }
 
 
+def contexto_tls(compatible):
+    ctx = ssl.create_default_context()  # se sigue verificando el certificado
+    if compatible:
+        # Algunos servidores públicos usan una configuración TLS antigua que
+        # OpenSSL 3 rechaza por defecto («UNEXPECTED_EOF_WHILE_READING»).
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def diagnostico():
+    """Muestra en el registro cómo responde el servidor (solo si todo ha fallado)."""
+    try:
+        r = subprocess.run(["curl", "-sS", "-v", "--max-time", "60", "-o", "/dev/null", URL],
+                           capture_output=True, text=True, timeout=90)
+        lineas = [l for l in r.stderr.splitlines() if l.startswith(("*", "<"))]
+        print("Diagnóstico con curl:\n" + "\n".join(lineas[-25:]), flush=True)
+    except Exception as e:
+        print("No se pudo ejecutar el diagnóstico:", e)
+
+
 def descargar():
     ultimo = None
-    for intento in range(3):
+    for intento, compatible in enumerate([False, True, True]):
         try:
             req = urllib.request.Request(URL, headers={"User-Agent": UA, "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=180) as r:
-                return json.loads(r.read().decode("utf-8-sig"))
+            with urllib.request.urlopen(req, timeout=180, context=contexto_tls(compatible)) as r:
+                datos = json.loads(r.read().decode("utf-8-sig"))
+                print(f"Descarga correcta (TLS {'compatible' if compatible else 'normal'}).", flush=True)
+                return datos
         except urllib.error.HTTPError as e:
             ultimo = f"HTTP {e.code}: {e.read()[:300]!r}"
         except Exception as e:  # red, tiempo de espera, JSON roto…
             ultimo = repr(e)
-        print(f"Intento {intento + 1} fallido: {ultimo}", flush=True)
-        time.sleep(20 * (intento + 1))
+        print(f"Intento {intento + 1} ({'TLS compatible' if compatible else 'TLS normal'}) fallido: {ultimo}", flush=True)
+        time.sleep(15)
+    diagnostico()
     sys.exit(f"No se pudo descargar del Ministerio: {ultimo}")
 
 
